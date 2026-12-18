@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: victim
+data:
+  DB_HOST: postgres
+  DB_NAME: orders
+  DB_USER: orders
+  REDIS_HOST: redis
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-credentials
+  namespace: victim
+type: Opaque
+stringData:
+  password: local-dev-only-password
