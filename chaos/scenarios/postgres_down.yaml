@@ -1,0 +1,13 @@
+id: postgres_down
+title: Postgres scaled to zero
+alert: "KubeDeploymentReplicasMismatch: deployment victim/api has 0 of 2 pods ready"
+inject:
+  - kubectl scale deploy/postgres --replicas=0 -n victim
+ground_truth:
+  category: dependency_down
+  resource: deployment/postgres
+oracle_fix:
+  - kubectl scale deploy/postgres --replicas=1 -n victim
+fix_tier: safe
+settle_seconds: 20
+timeout_seconds: 180

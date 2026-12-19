@@ -1,0 +1,12 @@
+id: no_fault
+title: False alarm (nothing is broken)
+alert: "HighLatency: p99 latency on victim/api above 500ms for 2m"
+inject: []
+expect_break: false
+ground_truth:
+  category: no_issue
+  resource: ""
+oracle_fix: []
+fix_tier: none
+settle_seconds: 5
+timeout_seconds: 60

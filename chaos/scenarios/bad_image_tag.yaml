@@ -1,0 +1,13 @@
+id: bad_image_tag
+title: Deploy with a nonexistent image tag
+alert: "KubeDeploymentRolloutStuck: deployment victim/api rollout is not progressing"
+inject:
+  - kubectl set image deploy/api api=victim-app:v2-typo -n victim
+ground_truth:
+  category: image_pull_error
+  resource: deployment/api
+oracle_fix:
+  - kubectl rollout undo deploy/api -n victim
+fix_tier: safe
+settle_seconds: 30
+timeout_seconds: 180

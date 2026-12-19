@@ -1,0 +1,13 @@
+id: selector_typo
+title: Service selector typo
+alert: "APIUnreachable: synthetic health check on victim/api is failing"
+inject:
+  - kubectl patch svc api -n victim -p '{"spec":{"selector":{"app":"apii"}}}'
+ground_truth:
+  category: service_misrouting
+  resource: service/api
+oracle_fix:
+  - kubectl patch svc api -n victim -p '{"spec":{"selector":{"app":"api"}}}'
+fix_tier: risky
+settle_seconds: 10
+timeout_seconds: 180

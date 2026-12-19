@@ -1,0 +1,13 @@
+id: memory_leak
+title: Deploy that enables a leaking cache
+alert: "KubePodCrashLooping: a pod of deployment victim/api is restarting repeatedly"
+inject:
+  - kubectl set env deploy/api CACHE_GROWTH_MB_PER_SEC=25 -n victim
+ground_truth:
+  category: oom_killed
+  resource: deployment/api
+oracle_fix:
+  - kubectl rollout undo deploy/api -n victim
+fix_tier: safe
+settle_seconds: 45
+timeout_seconds: 180
