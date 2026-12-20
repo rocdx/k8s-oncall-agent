@@ -10,11 +10,11 @@ import yaml
 SCENARIO_DIR = Path(__file__).resolve().parent.parent / "chaos" / "scenarios"
 
 CATEGORIES = {
-    "dependency_down": "a dependency (database, cache) is unavailable",
-    "service_misrouting": "a Service doesn't route to its pods (selector or port)",
-    "image_pull_error": "the image can't be pulled (bad name or tag)",
-    "bad_config": "an env var, ConfigMap, or Secret value is wrong",
-    "oom_killed": "a container exceeds its memory limit",
+    "dependency_down": "a dependency the app needs (database, cache) is down or unreachable",
+    "service_misrouting": "pods are healthy but a Service can't route traffic to them (selector or port mismatch)",
+    "image_pull_error": "pods can't start because the container image can't be pulled (bad name or tag)",
+    "bad_config": "a wrong env var, ConfigMap, or Secret value makes the app fail or misbehave; if containers are being OOMKilled, use oom_killed instead",
+    "oom_killed": "containers are killed for exceeding their memory limit (OOMKilled, exit code 137), even if a config or code change caused the memory growth",
     "no_issue": "nothing is actually wrong (false alarm)",
 }
 FIX_TIERS = {"safe", "risky", "none"}
