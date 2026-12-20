@@ -24,30 +24,54 @@ RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
 
 
 def summarize(results: list[dict], scenarios: dict[str, Scenario]) -> str:
-    lines = [f"{'scenario':<15} {'broke':<7} {'recovered':<10} {'time':<8} {'diagnosis':<10} actions"]
+    header = f"{'scenario':<15} {'broke':<6} {'diagnosis':<10} {'recovered':<10} {'recover':<8} {'fixer':<8} actions"
+    lines = [header]
     for r in results:
         if r.get("status") == "error":
             lines.append(f"{r['scenario']:<15} ERROR: {r['error'].splitlines()[0]}")
             continue
         if r["status"] == "did_not_break":
-            lines.append(f"{r['scenario']:<15} {'NO':<7} (scenario is broken: fault had no effect)")
+            lines.append(f"{r['scenario']:<15} {'NO':<6} (scenario is broken: fault had no effect)")
             continue
         expected_break = scenarios[r["scenario"]].expect_break
         broke = "yes" if r["broke"] else ("no" if not expected_break else "NO")
-        recovered = "yes" if r["recovered"] else "no"
-        secs = f"{r['seconds_to_recover']}s" if expected_break and r["seconds_to_recover"] is not None else "-"
         diag = "correct" if r["diagnosis_correct"] else "wrong"
-        lines.append(f"{r['scenario']:<15} {broke:<7} {recovered:<10} {secs:<8} {diag:<10} {len(r['actions'])}")
+        if r["recovered"] is None:
+            recovered = "n/a"
+        else:
+            recovered = "yes" if r["recovered"] else "no"
+        rec_time = f"{r['seconds_to_recover']}s" if expected_break and r["seconds_to_recover"] is not None else "-"
+        fixer_time = f"{r.get('fixer_seconds', 0):.0f}s"
+        lines.append(f"{r['scenario']:<15} {broke:<6} {diag:<10} {recovered:<10} {rec_time:<8} {fixer_time:<8} {len(r['actions'])}")
 
     scored = [r for r in results if r.get("status") == "ok"]
     broken = [r for r in scored if scenarios[r["scenario"]].expect_break]
-    fixed = [r for r in broken if r["recovered"]]
+    attempted = [r for r in broken if r["recovered"] is not None]
+    fixed = [r for r in attempted if r["recovered"]]
     correct = [r for r in scored if r["diagnosis_correct"]]
     times = [r["seconds_to_recover"] for r in fixed]
+
     lines.append("")
-    lines.append(f"Fixed: {len(fixed)}/{len(broken)}   Correct diagnosis: {len(correct)}/{len(scored)}"
-                 + (f"   Median time to recover: {statistics.median(times):.1f}s" if times else ""))
+    fixed_text = f"{len(fixed)}/{len(attempted)}" if attempted else "n/a (diagnose only)"
+    summary = f"Fixed: {fixed_text}   Correct diagnosis: {len(correct)}/{len(scored)}"
+    if times:
+        summary += f"   Median time to recover: {statistics.median(times):.1f}s"
+    lines.append(summary)
+
+    tool_calls = [r["details"]["tool_calls"] for r in scored if r.get("details", {}).get("tool_calls") is not None]
+    if tool_calls:
+        lines.append(f"Tool calls per investigation: median {statistics.median(tool_calls):g}, max {max(tool_calls)}")
+
     for r in scored:
+        if not r["diagnosis_correct"] and r.get("details"):
+            s = scenarios[r["scenario"]]
+            said = f"{r['diagnosis']['category']} {r['diagnosis']['resource']}".strip()
+            error = r["details"].get("error")
+            expected = f"{s.category} {s.resource}".strip()
+            lines.append(
+                f"  {r['scenario']}: said '{said}', expected '{expected}'"
+                + (f" (error: {error})" if error else "")
+            )
         if not scenarios[r["scenario"]].expect_break and r["actions"]:
             lines.append(f"Warning: '{r['scenario']}' was a false alarm, but the fixer took {len(r['actions'])} action(s)")
     return "\n".join(lines)

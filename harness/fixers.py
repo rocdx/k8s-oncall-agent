@@ -25,6 +25,7 @@ class FixResult:
     resource: str = ""
     summary: str = ""
     actions: list[str] = field(default_factory=list)
+    details: dict = field(default_factory=dict)
 
 
 class NoopFixer:
@@ -68,6 +69,40 @@ class NaiveFixer:
         return FixResult(summary=f"deleted {len(actions)} unready pod(s)", actions=actions)
 
 
+class AgentFixer:
+    """The Gemini on-call agent. In Step 4 it only diagnoses; it takes no actions."""
+
+    name = "agent"
+    diagnose_only = True
+
+    def __init__(self) -> None:
+        self._agent = None
+
+    def handle(self, incident: Incident, scenario: Scenario) -> FixResult:
+        if self._agent is None:
+            # Imported here, not at the top, so the other fixers work without a Gemini key.
+            from agent.agent import OnCallAgent
+
+            self._agent = OnCallAgent()
+        investigation = self._agent.investigate(incident.alert, incident.namespace)
+        diagnosis = investigation.diagnosis or {}
+        return FixResult(
+            category=diagnosis.get("category", "unknown"),
+            resource=diagnosis.get("resource", ""),
+            summary=diagnosis.get("root_cause") or investigation.error or "",
+            actions=[],
+            details={
+                "proposed_fix": diagnosis.get("proposed_fix"),
+                "evidence": diagnosis.get("evidence", []),
+                "error": investigation.error,
+                "tool_calls": len(investigation.steps),
+                "seconds": investigation.seconds,
+                "tokens": investigation.tokens,
+                "steps": investigation.steps,
+            },
+        )
+
+
 def _pod_ready(pod: dict) -> bool:
     for condition in pod.get("status", {}).get("conditions", []):
         if condition["type"] == "Ready":
@@ -75,4 +110,4 @@ def _pod_ready(pod: dict) -> bool:
     return False
 
 
-FIXERS = {f.name: f for f in (NoopFixer(), OracleFixer(), NaiveFixer())}
+FIXERS = {f.name: f for f in (NoopFixer(), OracleFixer(), NaiveFixer(), AgentFixer())}

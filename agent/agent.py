@@ -82,8 +82,8 @@ class Investigation:
 class OnCallAgent:
     def __init__(self, model: str | None = None, max_tool_calls: int = MAX_TOOL_CALLS, verbose: bool = True):
         load_dotenv()
-        # Fail with a clear error if one Gemini call takes longer than 2 minutes (milliseconds).
-        self.client = genai.Client(http_options=types.HttpOptions(timeout=120_000))
+        # Fail with a clear error if one Gemini call takes longer than 5 minutes (milliseconds).
+        self.client = genai.Client(http_options=types.HttpOptions(timeout=300_000))
         self.model = model or os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
         self.thinking = os.getenv("GEMINI_THINKING", "").upper() or None
         self.max_tool_calls = max_tool_calls

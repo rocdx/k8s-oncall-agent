@@ -76,26 +76,36 @@ def run_scenario(scenario: Scenario, fixer, log=print) -> dict:
     incident = Incident(id=f"{scenario.id}-{int(time.time())}", alert=scenario.alert)
     t0 = time.monotonic()
     fix = fixer.handle(incident, scenario)
-
-    remaining = max(scenario.timeout_seconds - (time.monotonic() - t0), 0)
-    log(f"[{scenario.id}] waiting up to {remaining:.0f}s for a stable recovery")
-    wait_started = time.monotonic() - t0
-    recovered, healthy_after, final = wait_until_healthy(
-        timeout=remaining + SUSTAIN_SECONDS, sustain=SUSTAIN_SECONDS
-    )
+    fixer_seconds = round(time.monotonic() - t0, 1)
 
     correct = (
         fix.category == scenario.category
         and normalize_resource(fix.resource) == normalize_resource(scenario.resource)
     )
+
+    if getattr(fixer, "diagnose_only", False):
+        log(f"[{scenario.id}] diagnose-only fixer, so not waiting for a recovery")
+        recovered, seconds_to_recover = None, None
+        final = is_healthy()[1]
+    else:
+        remaining = max(scenario.timeout_seconds - (time.monotonic() - t0), 0)
+        log(f"[{scenario.id}] waiting up to {remaining:.0f}s for a stable recovery")
+        wait_started = time.monotonic() - t0
+        recovered, healthy_after, final = wait_until_healthy(
+            timeout=remaining + SUSTAIN_SECONDS, sustain=SUSTAIN_SECONDS
+        )
+        seconds_to_recover = round(wait_started + healthy_after, 1) if recovered else None
+
     result.update(
         status="ok",
         recovered=recovered,
-        seconds_to_recover=round(wait_started + healthy_after, 1) if recovered else None,
+        seconds_to_recover=seconds_to_recover,
+        fixer_seconds=fixer_seconds,
         final_state=final,
         diagnosis={"category": fix.category, "resource": fix.resource, "summary": fix.summary},
         diagnosis_correct=correct,
         actions=fix.actions,
+        details=fix.details,
     )
-    log(f"[{scenario.id}] recovered={recovered} diagnosis_correct={correct}")
+    log(f"[{scenario.id}] diagnosis_correct={correct} recovered={recovered}")
     return result
