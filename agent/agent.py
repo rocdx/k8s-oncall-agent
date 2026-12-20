@@ -182,6 +182,19 @@ class OnCallAgent:
             return wait_and_check(args.get("namespace", ""), args.get("seconds", 30))
         return run_tool(name, args)
 
+    def _check_finish(self, args: dict) -> str | None:
+        """The outcome the agent reports must match what the audit log says actually happened."""
+        outcome = args.get("outcome")
+        records = self.policy.records
+        if outcome == "fixed" and not any(r.outcome in ("executed", "approved") for r in records):
+            return ("you reported 'fixed', but no change was applied. Apply a fix, "
+                    "or finish with a different outcome.")
+        if outcome == "proposed_for_approval" and not any(r.outcome == "proposed" for r in records):
+            return ("you reported 'proposed_for_approval', but nothing has been proposed. Call the risky "
+                    "action (for example patch_service_selector) so the exact change is filed for a human, "
+                    "then finish.")
+        return None
+
     def _run(self, alert: str, namespace: str) -> Investigation:
         steps: list[dict] = []
         diagnosis: dict | None = None
@@ -221,8 +234,10 @@ class OnCallAgent:
                     output = ("Diagnosis recorded. Now fix the root cause using the action tools, "
                               "confirm with wait_and_check, then call finish_remediation.")
                 elif call.name == "finish_remediation":
-                    if diagnosis is None:
-                        output = "Submit your diagnosis first."
+                    problem = "Submit your diagnosis first." if diagnosis is None else self._check_finish(call.args)
+                    if problem:
+                        self._log(f"  -> finish_remediation({call.args.get('outcome')}) rejected: {problem}")
+                        output = f"REJECTED: {problem}"
                     else:
                         self._log(f"  -> finish_remediation: {call.args.get('outcome')}")
                         return Investigation(diagnosis, steps, remediation=call.args)
