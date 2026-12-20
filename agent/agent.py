@@ -1,10 +1,13 @@
-"""The on-call agent: hand Gemini the alert and the read-only tools, let it
-investigate step by step, and collect a structured diagnosis.
+"""The on-call agent: give an LLM the alert and the read-only tools, let it
+investigate step by step, and collect a structured diagnosis. In "fix" mode it then
+goes on to remediate, with every action passing through the policy in agent/actions.py.
 
 Which LLM it uses is set in .env (see agent/llm.py): LLM_PROVIDER, CLAUDE_MODEL, GEMINI_MODEL.
 
 Run it by hand against the live cluster:
   python -m agent.agent "KubePodCrashLooping: a pod of deployment victim/api is restarting repeatedly"
+  python -m agent.agent --fix "KubePodCrashLooping: a pod of deployment victim/api is restarting repeatedly"
+  python -m agent.agent --fix --dry-run "..."
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from dataclasses import dataclass, field
 
 from dotenv import load_dotenv
 
+from agent.actions import ACTION_DECLARATIONS, ACTIONS, ActionPolicy, wait_and_check
 from agent.k8s_tools import TOOL_DECLARATIONS, run_tool
 from agent.llm import QuotaExhausted, Turn, make_llm
 from harness.scenario import CATEGORIES
@@ -63,11 +67,28 @@ SUBMIT_DECLARATION = {
                 "items": {"type": "string"},
                 "description": "The key facts from your investigation that prove the root cause.",
             },
-            "proposed_fix": {"type": "string", "description": "What should be done to fix it. Do not do it."},
+            "proposed_fix": {"type": "string", "description": "What should be done to fix it. Do not do it yet."},
         },
         "required": ["category", "resource", "root_cause", "evidence", "proposed_fix"],
     },
 }
+
+
+REMEDIATION_PROMPT = """
+
+After you submit your diagnosis, you will be asked to fix the problem. Rules for fixing:
+- Fix the root cause from your diagnosis, not the symptom. Use the smallest, most reversible fix.
+- If a recent deploy broke something, rolling it back is the standard first fix.
+- SAFE actions run immediately: rollout_undo, scale_deployment, restart_deployment.
+- RISKY actions are only proposed for a human to approve: patch_service_selector, set_env_var,
+  set_memory_limit. If the right fix is risky, propose it once and finish with proposed_for_approval.
+- Never restart or change components that are not the root cause.
+- Never raise a memory limit to hide a memory leak.
+- After a safe action, use wait_and_check to confirm recovery. If it did not work, you may try
+  one more fix; otherwise finish with unable_to_fix so a human takes over.
+- Finish by calling finish_remediation exactly once."""
+
+REMEDIATION_BUDGET = 8
 
 
 @dataclass
@@ -77,6 +98,8 @@ class Investigation:
     seconds: float = 0.0
     error: str | None = None
     tokens: dict = field(default_factory=dict)
+    remediation: dict | None = None
+    actions: list[dict] = field(default_factory=list)
 
 
 def _empty_tokens() -> dict:
@@ -84,9 +107,21 @@ def _empty_tokens() -> dict:
 
 
 class OnCallAgent:
-    def __init__(self, max_tool_calls: int = MAX_TOOL_CALLS, verbose: bool = True):
+    def __init__(self, mode: str = "diagnose", max_tool_calls: int = MAX_TOOL_CALLS, verbose: bool = True,
+                 dry_run: bool | None = None, approve_risky: bool | None = None):
+        if mode not in ("diagnose", "fix"):
+            raise ValueError("mode must be 'diagnose' or 'fix'")
         load_dotenv()
-        self.llm = make_llm(SYSTEM_PROMPT, TOOL_DECLARATIONS + [SUBMIT_DECLARATION])
+        self.mode = mode
+        self.dry_run = dry_run
+        self.approve_risky = approve_risky
+        # Least privilege: in diagnose mode the model is never even told the action tools exist.
+        tools = TOOL_DECLARATIONS + [SUBMIT_DECLARATION]
+        system = SYSTEM_PROMPT
+        if mode == "fix":
+            tools = tools + ACTION_DECLARATIONS
+            system = SYSTEM_PROMPT + REMEDIATION_PROMPT
+        self.llm = make_llm(system, tools)
         self.max_tool_calls = max_tool_calls
         self.verbose = verbose
         self._tokens = _empty_tokens()
@@ -129,58 +164,100 @@ class OnCallAgent:
 
     def investigate(self, alert: str, namespace: str) -> Investigation:
         self._tokens = _empty_tokens()
+        self.policy = ActionPolicy(dry_run=self.dry_run, approve_risky=self.approve_risky)
         start = time.monotonic()
-        result = self._investigate(alert, namespace)
+        result = self._run(alert, namespace)
         result.seconds = round(time.monotonic() - start, 1)
         result.tokens = dict(self._tokens)
+        result.actions = self.policy.audit_log()
         return result
 
-    def _investigate(self, alert: str, namespace: str) -> Investigation:
-        steps: list[dict] = []
-        self.llm.start(f"ALERT: {alert}\nNamespace: {namespace}\nInvestigate and submit your diagnosis.")
-        nudged = False
+    def _run_tool(self, name: str, args: dict) -> str:
+        if name in ACTIONS:
+            return self.policy.handle(name, args)
+        if name == "wait_and_check":
+            return wait_and_check(args.get("namespace", ""), args.get("seconds", 30))
+        return run_tool(name, args)
 
-        for _ in range(self.max_tool_calls + 3):
+    def _run(self, alert: str, namespace: str) -> Investigation:
+        steps: list[dict] = []
+        diagnosis: dict | None = None
+        remediation_steps = 0
+        nudged = False
+        self.llm.start(f"ALERT: {alert}\nNamespace: {namespace}\nInvestigate and submit your diagnosis.")
+
+        for _ in range(self.max_tool_calls + REMEDIATION_BUDGET + 4):
             try:
                 turn = self._step()
             except QuotaExhausted as exc:
-                return Investigation(None, steps, error=f"quota exhausted: {exc}")
+                return Investigation(diagnosis, steps, error=f"quota exhausted: {exc}")
             except Exception as exc:
-                return Investigation(None, steps, error=f"LLM call failed: {exc.__class__.__name__}: {exc}")
+                return Investigation(diagnosis, steps, error=f"LLM call failed: {exc.__class__.__name__}: {exc}")
 
             if not turn.calls:
                 if nudged:
                     break
-                self._log("  (model answered without submitting; asking it to call submit_diagnosis)")
-                self.llm.add_user_text("Please finish by calling submit_diagnosis with your best diagnosis.")
+                finish = "finish_remediation" if diagnosis else "submit_diagnosis"
+                self._log(f"  (model answered without calling {finish}; reminding it)")
+                self.llm.add_user_text(f"Please continue by calling {finish}.")
                 nudged = True
                 continue
 
             results = []
             for call in turn.calls:
-                if call.name == "submit_diagnosis":
-                    self._log(f"  -> submit_diagnosis: {call.args.get('category')} {call.args.get('resource')}")
-                    return Investigation(call.args, steps)
-                if len(steps) >= self.max_tool_calls:
-                    output = "Tool budget used up. Call submit_diagnosis now with your best diagnosis."
+                if call.name == "submit_diagnosis" and diagnosis is None:
+                    diagnosis = call.args
+                    self.policy.set_diagnosis(diagnosis)
+                    self._log(f"  -> submit_diagnosis: {diagnosis.get('category')} {diagnosis.get('resource')}")
+                    if self.mode == "diagnose":
+                        return Investigation(diagnosis, steps)
+                    if diagnosis.get("category") == "no_issue":
+                        self._log("  (no_issue: nothing to fix, so no actions are allowed)")
+                        return Investigation(diagnosis, steps, remediation={
+                            "outcome": "no_action_needed", "summary": "Diagnosed no_issue; took no action."})
+                    output = ("Diagnosis recorded. Now fix the root cause using the action tools, "
+                              "confirm with wait_and_check, then call finish_remediation.")
+                elif call.name == "finish_remediation":
+                    if diagnosis is None:
+                        output = "Submit your diagnosis first."
+                    else:
+                        self._log(f"  -> finish_remediation: {call.args.get('outcome')}")
+                        return Investigation(diagnosis, steps, remediation=call.args)
                 else:
-                    arg_text = ", ".join(f"{k}={v}" for k, v in call.args.items())
-                    self._log(f"  -> {call.name}({arg_text})")
-                    output = run_tool(call.name, call.args)
-                    steps.append({"tool": call.name, "args": call.args, "result": output[:1500]})
+                    over_budget = (remediation_steps >= REMEDIATION_BUDGET) if diagnosis else (len(steps) >= self.max_tool_calls)
+                    if over_budget:
+                        finish = "finish_remediation" if diagnosis else "submit_diagnosis"
+                        output = f"Tool budget used up. Call {finish} now."
+                    else:
+                        arg_text = ", ".join(f"{k}={v}" for k, v in call.args.items())
+                        self._log(f"  -> {call.name}({arg_text})")
+                        output = self._run_tool(call.name, call.args)
+                        if call.name in ACTIONS:
+                            self._log(f"     {output.split('.')[0]}")
+                        steps.append({"tool": call.name, "args": call.args, "result": output[:1500],
+                                      "phase": "remediate" if diagnosis else "investigate"})
+                        if diagnosis:
+                            remediation_steps += 1
                 results.append((call, output))
             self.llm.add_tool_results(results)
 
-        return Investigation(None, steps, error="agent never submitted a diagnosis")
+        error = "agent never finished remediation" if diagnosis else "agent never submitted a diagnosis"
+        return Investigation(diagnosis, steps, error=error)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit('usage: python -m agent.agent "ALERT TEXT" [namespace]')
-    alert_text = sys.argv[1]
-    ns = sys.argv[2] if len(sys.argv) > 2 else "victim"
-    agent = OnCallAgent()
-    print(f"Investigating with {agent.model}: {alert_text}\n")
+    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    rest = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not rest:
+        sys.exit('usage: python -m agent.agent [--fix] [--dry-run] [--approve-risky] "ALERT TEXT" [namespace]')
+    agent = OnCallAgent(
+        mode="fix" if "--fix" in flags else "diagnose",
+        dry_run=True if "--dry-run" in flags else None,
+        approve_risky=True if "--approve-risky" in flags else None,
+    )
+    alert_text = rest[0]
+    ns = rest[1] if len(rest) > 1 else "victim"
+    print(f"Investigating with {agent.model} (mode: {agent.mode}): {alert_text}\n")
     result = agent.investigate(alert_text, ns)
     t = result.tokens
     print(
@@ -189,5 +266,11 @@ if __name__ == "__main__":
     )
     if result.error:
         print(f"ERROR: {result.error}")
-    else:
-        print(json.dumps(result.diagnosis, indent=2))
+    print("\nDIAGNOSIS")
+    print(json.dumps(result.diagnosis, indent=2))
+    if agent.mode == "fix":
+        print("\nREMEDIATION")
+        print(json.dumps(result.remediation, indent=2))
+        print("\nAUDIT LOG (every action request, allowed or not)")
+        for a in result.actions:
+            print(f"  [{a['outcome'].upper()}] {a['tier']} {a['action']}: {a['detail']}")

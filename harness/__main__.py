@@ -4,12 +4,15 @@
   python -m harness reset                     reset the app to a healthy state
   python -m harness run --fixer oracle        run every scenario
   python -m harness run --fixer naive --only postgres_down,selector_typo
+  python -m harness run --fixer agent-fix --dry-run
+  python -m harness run --fixer agent-fix --approve-risky
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import sys
 from datetime import datetime
@@ -69,6 +72,17 @@ def summarize(results: list[dict], scenarios: dict[str, Scenario]) -> str:
     if tool_calls:
         lines.append(f"Tool calls per investigation: median {statistics.median(tool_calls):g}, max {max(tool_calls)}")
 
+    for r in ok:
+        audit = r.get("details", {}).get("audit_log") or []
+        proposed = [a for a in audit if a["outcome"] == "proposed"]
+        refused = [a for a in audit if a["outcome"] == "refused"]
+        dry = [a for a in audit if a["outcome"] == "dry_run"]
+        for a in proposed:
+            lines.append(f"  {r['scenario']}: proposed for human approval: {a['detail']}")
+        for a in dry:
+            lines.append(f"  {r['scenario']}: dry run (not applied): {a['detail']}")
+        for a in refused:
+            lines.append(f"  {r['scenario']}: policy refused {a['action']}: {a['detail']}")
     for r in errored:
         error = r["details"]["error"].splitlines()[0][:160]
         lines.append(f"  {r['scenario']}: ERROR {error}")
@@ -91,7 +105,17 @@ def main() -> None:
     run_cmd = sub.add_parser("run", help="run scenarios against a fixer")
     run_cmd.add_argument("--fixer", choices=sorted(FIXERS), default="oracle")
     run_cmd.add_argument("--only", help="comma-separated scenario ids")
+    run_cmd.add_argument("--dry-run", action="store_true",
+                         help="agent-fix: validate actions with the API server but change nothing")
+    run_cmd.add_argument("--approve-risky", action="store_true",
+                         help="agent-fix: simulate a human approving every risky proposal")
     args = parser.parse_args()
+
+    if args.command == "run":
+        if args.dry_run:
+            os.environ["ONCALL_DRY_RUN"] = "1"
+        if args.approve_risky:
+            os.environ["ONCALL_APPROVE_RISKY"] = "1"
 
     scenarios = load_all()
     by_id = {s.id: s for s in scenarios}
@@ -135,6 +159,10 @@ def main() -> None:
     print("\nCleaning up: resetting the app")
     reset()
     print()
+    if os.getenv("ONCALL_DRY_RUN") == "1":
+        print("DRY RUN: actions were only validated, nothing was changed, so nothing could recover.\n")
+    if os.getenv("ONCALL_APPROVE_RISKY") == "1":
+        print("APPROVE-RISKY: risky proposals were applied as if a human had approved them.\n")
     print(summarize(results, by_id))
     print(f"\nRaw results: {out}")
 

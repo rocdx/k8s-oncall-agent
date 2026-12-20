@@ -70,27 +70,29 @@ class NaiveFixer:
 
 
 class AgentFixer:
-    """The Gemini on-call agent. In Step 4 it only diagnoses; it takes no actions."""
+    """The LLM on-call agent in diagnose-only mode: it investigates but changes nothing."""
 
     name = "agent"
     diagnose_only = True
+    mode = "diagnose"
 
     def __init__(self) -> None:
         self._agent = None
 
     def handle(self, incident: Incident, scenario: Scenario) -> FixResult:
         if self._agent is None:
-            # Imported here, not at the top, so the other fixers work without a Gemini key.
+            # Imported here, not at the top, so the other fixers work without an LLM.
             from agent.agent import OnCallAgent
 
-            self._agent = OnCallAgent()
+            self._agent = OnCallAgent(mode=self.mode)
         investigation = self._agent.investigate(incident.alert, incident.namespace)
         diagnosis = investigation.diagnosis or {}
+        changes = [a for a in investigation.actions if a["outcome"] in ("executed", "approved")]
         return FixResult(
             category=diagnosis.get("category", "unknown"),
             resource=diagnosis.get("resource", ""),
             summary=diagnosis.get("root_cause") or investigation.error or "",
-            actions=[],
+            actions=[f"{a['action']}: {a['detail']}" for a in changes],
             details={
                 "proposed_fix": diagnosis.get("proposed_fix"),
                 "evidence": diagnosis.get("evidence", []),
@@ -98,9 +100,19 @@ class AgentFixer:
                 "tool_calls": len(investigation.steps),
                 "seconds": investigation.seconds,
                 "tokens": investigation.tokens,
+                "remediation": investigation.remediation,
+                "audit_log": investigation.actions,
                 "steps": investigation.steps,
             },
         )
+
+
+class AgentFixFixer(AgentFixer):
+    """The LLM on-call agent in fix mode: it diagnoses, then remediates through the action policy."""
+
+    name = "agent-fix"
+    diagnose_only = False
+    mode = "fix"
 
 
 def _pod_ready(pod: dict) -> bool:
@@ -110,4 +122,4 @@ def _pod_ready(pod: dict) -> bool:
     return False
 
 
-FIXERS = {f.name: f for f in (NoopFixer(), OracleFixer(), NaiveFixer(), AgentFixer())}
+FIXERS = {f.name: f for f in (NoopFixer(), OracleFixer(), NaiveFixer(), AgentFixer(), AgentFixFixer())}
