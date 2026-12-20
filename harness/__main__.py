@@ -124,8 +124,8 @@ def main() -> None:
             print(f"[{s.id}] ERROR: {exc}")
             results.append({"scenario": s.id, "fixer": fixer.name, "status": "error", "error": str(exc)})
         error = (results[-1].get("details") or {}).get("error") or ""
-        if "daily quota" in error:
-            print("\nStopping early: the LLM's daily quota is used up, so every remaining scenario would fail.")
+        if "quota exhausted" in error:
+            print("\nStopping early: the LLM's quota or spending limit is used up, so every remaining scenario would fail.")
             break
 
     RESULTS_DIR.mkdir(exist_ok=True)

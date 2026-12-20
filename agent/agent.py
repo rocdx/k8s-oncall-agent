@@ -1,6 +1,8 @@
 """The on-call agent: hand Gemini the alert and the read-only tools, let it
 investigate step by step, and collect a structured diagnosis.
 
+Which LLM it uses is set in .env (see agent/llm.py): LLM_PROVIDER, CLAUDE_MODEL, GEMINI_MODEL.
+
 Run it by hand against the live cluster:
   python -m agent.agent "KubePodCrashLooping: a pod of deployment victim/api is restarting repeatedly"
 """
@@ -8,16 +10,14 @@ Run it by hand against the live cluster:
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from dataclasses import dataclass, field
 
 from dotenv import load_dotenv
-from google import genai
-from google.genai import errors, types
 
 from agent.k8s_tools import TOOL_DECLARATIONS, run_tool
+from agent.llm import QuotaExhausted, Turn, make_llm
 from harness.scenario import CATEGORIES
 
 MAX_TOOL_CALLS = 15
@@ -76,122 +76,102 @@ class Investigation:
     steps: list[dict] = field(default_factory=list)
     seconds: float = 0.0
     error: str | None = None
-    tokens: dict = field(default_factory=lambda: {"total": 0, "thinking": 0, "gemini_calls": 0})
+    tokens: dict = field(default_factory=dict)
+
+
+def _empty_tokens() -> dict:
+    return {"llm_calls": 0, "input": 0, "output": 0, "thinking": 0, "cached": 0}
 
 
 class OnCallAgent:
-    def __init__(self, model: str | None = None, max_tool_calls: int = MAX_TOOL_CALLS, verbose: bool = True):
+    def __init__(self, max_tool_calls: int = MAX_TOOL_CALLS, verbose: bool = True):
         load_dotenv()
-        # Fail with a clear error if one Gemini call takes longer than 5 minutes (milliseconds).
-        self.client = genai.Client(http_options=types.HttpOptions(timeout=300_000))
-        self.model = model or os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
-        self.thinking = os.getenv("GEMINI_THINKING", "").upper() or None
+        self.llm = make_llm(SYSTEM_PROMPT, TOOL_DECLARATIONS + [SUBMIT_DECLARATION])
         self.max_tool_calls = max_tool_calls
         self.verbose = verbose
-        self.config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            tools=[types.Tool(function_declarations=TOOL_DECLARATIONS + [SUBMIT_DECLARATION])],
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            thinking_config=types.ThinkingConfig(thinking_level=self.thinking) if self.thinking else None,
-        )
-        self._tokens = {"total": 0, "thinking": 0, "gemini_calls": 0}
+        self._tokens = _empty_tokens()
+
+    @property
+    def model(self) -> str:
+        return f"{self.llm.provider}/{self.llm.model}"
 
     def _log(self, message: str) -> None:
         if self.verbose:
             print(message, flush=True)
 
-    def _generate(self, contents: list) -> types.GenerateContentResponse:
-        """Call Gemini, waiting and retrying on rate limits, server errors, and network blips."""
+    def _step(self) -> Turn:
+        """Ask the model for its next move, waiting and retrying on temporary problems."""
         for attempt in range(7):
+            started = time.monotonic()
             try:
-                started = time.monotonic()
-                response = self.client.models.generate_content(
-                    model=self.model, contents=contents, config=self.config
-                )
-                usage = getattr(response, "usage_metadata", None)
-                thinking = (usage.thoughts_token_count or 0) if usage else 0
-                self._tokens["gemini_calls"] += 1
-                self._tokens["thinking"] += thinking
-                self._tokens["total"] += (usage.total_token_count or 0) if usage else 0
-                self._log(f"     [gemini {time.monotonic() - started:.1f}s, {thinking} thinking tokens]")
-                return response
-            except errors.APIError as exc:
-                if exc.code == 429 and "per day" in str(exc).lower():
-                    # A daily quota won't reset for hours, so waiting a minute is pointless.
-                    raise RuntimeError(f"daily quota exhausted for {self.model}: {exc.message}") from exc
-                if exc.code not in (429, 500, 503, 504) or attempt == 6:
-                    raise
-                reason = f"Gemini returned {exc.code}"
+                turn = self.llm.step()
             except Exception as exc:
-                # Network problems (DNS failure, dropped connection) are usually brief.
-                if attempt == 6:
+                kind = self.llm.classify_error(exc)
+                if kind == "quota":
+                    raise QuotaExhausted(f"{self.model}: {exc}") from exc
+                if kind == "fatal" or attempt == 6:
                     raise
-                reason = f"network error: {exc.__class__.__name__}"
-            wait = min(5 * 2**attempt, 60)
-            self._log(f"  ({reason}, retrying in {wait}s)")
-            time.sleep(wait)
+                wait = min(5 * 2**attempt, 60)
+                self._log(f"  ({exc.__class__.__name__}, retrying in {wait}s)")
+                time.sleep(wait)
+                continue
+            self._tokens["llm_calls"] += 1
+            self._tokens["input"] += turn.input_tokens
+            self._tokens["output"] += turn.output_tokens
+            self._tokens["thinking"] += turn.thinking_tokens
+            self._tokens["cached"] += turn.cached_tokens
+            self._log(
+                f"     [{self.llm.provider} {time.monotonic() - started:.1f}s, "
+                f"{turn.input_tokens} in ({turn.cached_tokens} cached), {turn.output_tokens} out]"
+            )
+            return turn
         raise RuntimeError("unreachable")
 
     def investigate(self, alert: str, namespace: str) -> Investigation:
+        self._tokens = _empty_tokens()
+        start = time.monotonic()
         result = self._investigate(alert, namespace)
+        result.seconds = round(time.monotonic() - start, 1)
         result.tokens = dict(self._tokens)
-        result.seconds = round(result.seconds, 1)
         return result
 
     def _investigate(self, alert: str, namespace: str) -> Investigation:
-        self._tokens = {"total": 0, "thinking": 0, "gemini_calls": 0}
-        start = time.monotonic()
         steps: list[dict] = []
-        contents = [
-            types.Content(
-                role="user",
-                parts=[types.Part.from_text(
-                    text=f"ALERT: {alert}\nNamespace: {namespace}\nInvestigate and submit your diagnosis."
-                )],
-            )
-        ]
+        self.llm.start(f"ALERT: {alert}\nNamespace: {namespace}\nInvestigate and submit your diagnosis.")
         nudged = False
 
         for _ in range(self.max_tool_calls + 3):
             try:
-                response = self._generate(contents)
+                turn = self._step()
+            except QuotaExhausted as exc:
+                return Investigation(None, steps, error=f"quota exhausted: {exc}")
             except Exception as exc:
-                return Investigation(None, steps, time.monotonic() - start, f"Gemini call failed: {exc}")
-            if not response.candidates or response.candidates[0].content is None:
-                return Investigation(None, steps, time.monotonic() - start, "Gemini returned no content")
+                return Investigation(None, steps, error=f"LLM call failed: {exc.__class__.__name__}: {exc}")
 
-            contents.append(response.candidates[0].content)
-            calls = response.function_calls or []
-
-            if not calls:
+            if not turn.calls:
                 if nudged:
                     break
                 self._log("  (model answered without submitting; asking it to call submit_diagnosis)")
-                contents.append(types.Content(role="user", parts=[types.Part.from_text(
-                    text="Please finish by calling submit_diagnosis with your best diagnosis."
-                )]))
+                self.llm.add_user_text("Please finish by calling submit_diagnosis with your best diagnosis.")
                 nudged = True
                 continue
 
             results = []
-            for call in calls:
-                args = dict(call.args or {})
+            for call in turn.calls:
                 if call.name == "submit_diagnosis":
-                    self._log(f"  -> submit_diagnosis: {args.get('category')} {args.get('resource')}")
-                    return Investigation(args, steps, round(time.monotonic() - start, 1))
+                    self._log(f"  -> submit_diagnosis: {call.args.get('category')} {call.args.get('resource')}")
+                    return Investigation(call.args, steps)
                 if len(steps) >= self.max_tool_calls:
                     output = "Tool budget used up. Call submit_diagnosis now with your best diagnosis."
                 else:
-                    arg_text = ", ".join(f"{k}={v}" for k, v in args.items())
+                    arg_text = ", ".join(f"{k}={v}" for k, v in call.args.items())
                     self._log(f"  -> {call.name}({arg_text})")
-                    output = run_tool(call.name, args)
-                    steps.append({"tool": call.name, "args": args, "result": output[:1500]})
-                results.append(types.Part.from_function_response(
-                    name=call.name, response={"result": output}, id=call.id
-                ))
-            contents.append(types.Content(role="user", parts=results))
+                    output = run_tool(call.name, call.args)
+                    steps.append({"tool": call.name, "args": call.args, "result": output[:1500]})
+                results.append((call, output))
+            self.llm.add_tool_results(results)
 
-        return Investigation(None, steps, round(time.monotonic() - start, 1), "agent never submitted a diagnosis")
+        return Investigation(None, steps, error="agent never submitted a diagnosis")
 
 
 if __name__ == "__main__":
@@ -200,11 +180,13 @@ if __name__ == "__main__":
     alert_text = sys.argv[1]
     ns = sys.argv[2] if len(sys.argv) > 2 else "victim"
     agent = OnCallAgent()
-    print(f"Investigating with {agent.model} (thinking: {agent.thinking or 'model default'}): {alert_text}\n")
+    print(f"Investigating with {agent.model}: {alert_text}\n")
     result = agent.investigate(alert_text, ns)
     t = result.tokens
-    print(f"\nFinished in {result.seconds}s: {len(result.steps)} tool calls, {t['gemini_calls']} Gemini calls, "
-          f"{t['total']} tokens ({t['thinking']} of them thinking)")
+    print(
+        f"\nFinished in {result.seconds}s: {len(result.steps)} tool calls, {t['llm_calls']} LLM calls, "
+        f"{t['input']} input tokens ({t['cached']} from cache), {t['output']} output tokens"
+    )
     if result.error:
         print(f"ERROR: {result.error}")
     else:
