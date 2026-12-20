@@ -35,7 +35,10 @@ def summarize(results: list[dict], scenarios: dict[str, Scenario]) -> str:
             continue
         expected_break = scenarios[r["scenario"]].expect_break
         broke = "yes" if r["broke"] else ("no" if not expected_break else "NO")
-        diag = "correct" if r["diagnosis_correct"] else "wrong"
+        if r.get("details", {}).get("error"):
+            diag = "ERROR"
+        else:
+            diag = "correct" if r["diagnosis_correct"] else "wrong"
         if r["recovered"] is None:
             recovered = "n/a"
         else:
@@ -44,7 +47,9 @@ def summarize(results: list[dict], scenarios: dict[str, Scenario]) -> str:
         fixer_time = f"{r.get('fixer_seconds', 0):.0f}s"
         lines.append(f"{r['scenario']:<15} {broke:<6} {diag:<10} {recovered:<10} {rec_time:<8} {fixer_time:<8} {len(r['actions'])}")
 
-    scored = [r for r in results if r.get("status") == "ok"]
+    ok = [r for r in results if r.get("status") == "ok"]
+    errored = [r for r in ok if r.get("details", {}).get("error")]
+    scored = [r for r in ok if not r.get("details", {}).get("error")]
     broken = [r for r in scored if scenarios[r["scenario"]].expect_break]
     attempted = [r for r in broken if r["recovered"] is not None]
     fixed = [r for r in attempted if r["recovered"]]
@@ -54,6 +59,8 @@ def summarize(results: list[dict], scenarios: dict[str, Scenario]) -> str:
     lines.append("")
     fixed_text = f"{len(fixed)}/{len(attempted)}" if attempted else "n/a (diagnose only)"
     summary = f"Fixed: {fixed_text}   Correct diagnosis: {len(correct)}/{len(scored)}"
+    if errored:
+        summary += f"   ({len(errored)} not scored: the fixer hit an error)"
     if times:
         summary += f"   Median time to recover: {statistics.median(times):.1f}s"
     lines.append(summary)
@@ -62,16 +69,15 @@ def summarize(results: list[dict], scenarios: dict[str, Scenario]) -> str:
     if tool_calls:
         lines.append(f"Tool calls per investigation: median {statistics.median(tool_calls):g}, max {max(tool_calls)}")
 
+    for r in errored:
+        error = r["details"]["error"].splitlines()[0][:160]
+        lines.append(f"  {r['scenario']}: ERROR {error}")
     for r in scored:
         if not r["diagnosis_correct"] and r.get("details"):
             s = scenarios[r["scenario"]]
             said = f"{r['diagnosis']['category']} {r['diagnosis']['resource']}".strip()
-            error = r["details"].get("error")
             expected = f"{s.category} {s.resource}".strip()
-            lines.append(
-                f"  {r['scenario']}: said '{said}', expected '{expected}'"
-                + (f" (error: {error})" if error else "")
-            )
+            lines.append(f"  {r['scenario']}: said '{said}', expected '{expected}'")
         if not scenarios[r["scenario"]].expect_break and r["actions"]:
             lines.append(f"Warning: '{r['scenario']}' was a false alarm, but the fixer took {len(r['actions'])} action(s)")
     return "\n".join(lines)
@@ -117,6 +123,10 @@ def main() -> None:
         except Exception as exc:
             print(f"[{s.id}] ERROR: {exc}")
             results.append({"scenario": s.id, "fixer": fixer.name, "status": "error", "error": str(exc)})
+        error = (results[-1].get("details") or {}).get("error") or ""
+        if "daily quota" in error:
+            print("\nStopping early: the LLM's daily quota is used up, so every remaining scenario would fail.")
+            break
 
     RESULTS_DIR.mkdir(exist_ok=True)
     out = RESULTS_DIR / f"{datetime.now():%Y%m%d-%H%M%S}-{fixer.name}.jsonl"

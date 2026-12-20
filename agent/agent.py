@@ -101,8 +101,8 @@ class OnCallAgent:
             print(message, flush=True)
 
     def _generate(self, contents: list) -> types.GenerateContentResponse:
-        """Call Gemini, retrying a few times on rate limits and temporary server errors."""
-        for attempt in range(4):
+        """Call Gemini, waiting and retrying on rate limits, server errors, and network blips."""
+        for attempt in range(7):
             try:
                 started = time.monotonic()
                 response = self.client.models.generate_content(
@@ -116,12 +116,20 @@ class OnCallAgent:
                 self._log(f"     [gemini {time.monotonic() - started:.1f}s, {thinking} thinking tokens]")
                 return response
             except errors.APIError as exc:
-                if exc.code in (429, 500, 503, 504) and attempt < 3:
-                    wait = 5 * 2**attempt
-                    self._log(f"  (Gemini returned {exc.code}, retrying in {wait}s)")
-                    time.sleep(wait)
-                    continue
-                raise
+                if exc.code == 429 and "per day" in str(exc).lower():
+                    # A daily quota won't reset for hours, so waiting a minute is pointless.
+                    raise RuntimeError(f"daily quota exhausted for {self.model}: {exc.message}") from exc
+                if exc.code not in (429, 500, 503, 504) or attempt == 6:
+                    raise
+                reason = f"Gemini returned {exc.code}"
+            except Exception as exc:
+                # Network problems (DNS failure, dropped connection) are usually brief.
+                if attempt == 6:
+                    raise
+                reason = f"network error: {exc.__class__.__name__}"
+            wait = min(5 * 2**attempt, 60)
+            self._log(f"  ({reason}, retrying in {wait}s)")
+            time.sleep(wait)
         raise RuntimeError("unreachable")
 
     def investigate(self, alert: str, namespace: str) -> Investigation:
