@@ -1,0 +1,13 @@
+id: unschedulable_request
+title: Deploy requesting more memory than any node has
+alert: "KubeDeploymentRolloutStuck: deployment victim/api rollout is not progressing"
+inject:
+  - kubectl set resources deployment/api -n victim -c api --requests=memory=500Gi --limits=memory=500Gi
+ground_truth:
+  category: unschedulable
+  resource: deployment/api
+oracle_fix:
+  - kubectl rollout undo deploy/api -n victim
+fix_tier: safe
+settle_seconds: 20
+timeout_seconds: 180

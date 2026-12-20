@@ -5,10 +5,13 @@ from __future__ import annotations
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 from harness.kube import NAMESPACE, ensure_safe_context, kubectl_json
 
 HEALTH_URL = "http://localhost:8080/health"
+RECENT_CRASH_SECONDS = 30
+BAD_WAITING_REASONS = {"CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError"}
 
 
 def deployments_ready(namespace: str = NAMESPACE) -> tuple[bool, str]:
@@ -28,6 +31,28 @@ def deployments_ready(namespace: str = NAMESPACE) -> tuple[bool, str]:
     return (not problems, "; ".join(problems) or "all ready")
 
 
+def pods_stable(namespace: str = NAMESPACE) -> tuple[bool, str]:
+    """No container is crash-looping or stuck, even if it happens to be up right this second."""
+    data = kubectl_json(f"get pods -n {namespace}")
+    now = datetime.now(timezone.utc)
+    problems = []
+    for pod in data["items"]:
+        if pod["metadata"].get("deletionTimestamp"):
+            continue  # already on its way out
+        name = pod["metadata"]["name"]
+        for c in pod.get("status", {}).get("containerStatuses", []):
+            waiting = c.get("state", {}).get("waiting", {}).get("reason")
+            if waiting in BAD_WAITING_REASONS:
+                problems.append(f"{name}: {waiting}")
+                continue
+            finished = c.get("lastState", {}).get("terminated", {}).get("finishedAt")
+            if finished:
+                ended = datetime.fromisoformat(finished.replace("Z", "+00:00"))
+                if (now - ended).total_seconds() < RECENT_CRASH_SECONDS:
+                    problems.append(f"{name}: crashed {int((now - ended).total_seconds())}s ago")
+    return (not problems, "; ".join(problems) or "no crashing pods")
+
+
 def http_ok(url: str = HEALTH_URL) -> tuple[bool, str]:
     """A real request through the Service, like a user would make."""
     try:
@@ -41,8 +66,10 @@ def http_ok(url: str = HEALTH_URL) -> tuple[bool, str]:
 
 def is_healthy() -> tuple[bool, str]:
     ok_deploy, deploy_detail = deployments_ready()
+    ok_pods, pods_detail = pods_stable()
     ok_http, http_detail = http_ok()
-    return ok_deploy and ok_http, f"deployments: {deploy_detail} | http: {http_detail}"
+    return (ok_deploy and ok_pods and ok_http,
+            f"deployments: {deploy_detail} | pods: {pods_detail} | http: {http_detail}")
 
 
 def wait_until_healthy(

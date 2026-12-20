@@ -15,6 +15,8 @@ CATEGORIES = {
     "image_pull_error": "pods can't start because the container image can't be pulled (bad name or tag)",
     "bad_config": "a wrong env var, ConfigMap, or Secret value makes the app fail or misbehave; if containers are being OOMKilled, use oom_killed instead",
     "oom_killed": "containers are killed for exceeding their memory limit (OOMKilled, exit code 137), even if a config or code change caused the memory growth",
+    "probe_misconfigured": "a liveness or readiness probe is misconfigured (wrong path or port), so Kubernetes restarts or isolates containers that are actually fine",
+    "unschedulable": "pods stay Pending because no node can fit them (resource requests too large, or node constraints)",
     "no_issue": "nothing is actually wrong (false alarm)",
 }
 FIX_TIERS = {"safe", "risky", "none"}

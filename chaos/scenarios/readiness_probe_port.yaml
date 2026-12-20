@@ -1,0 +1,13 @@
+id: readiness_probe_port
+title: Deploy with the readiness probe on the wrong port
+alert: "KubeDeploymentRolloutStuck: deployment victim/api rollout is not progressing"
+inject:
+  - kubectl patch deployment api -n victim --type json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/port","value":9999}]'
+ground_truth:
+  category: probe_misconfigured
+  resource: deployment/api
+oracle_fix:
+  - kubectl rollout undo deploy/api -n victim
+fix_tier: safe
+settle_seconds: 30
+timeout_seconds: 180

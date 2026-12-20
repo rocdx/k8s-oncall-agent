@@ -84,6 +84,9 @@ After you submit your diagnosis, you will be asked to fix the problem. Rules for
   set_memory_limit. If the right fix is risky, propose it once and finish with proposed_for_approval.
 - Never restart or change components that are not the root cause.
 - Never raise a memory limit to hide a memory leak.
+- If the real fix needs something none of your actions can do (for example, changing a Secret or
+  ConfigMap), don't pretend another action fixes it. You may apply a safe action that restores
+  service in the meantime, but finish with unable_to_fix and say exactly what a human must change.
 - After a safe action, use wait_and_check to confirm recovery. If it did not work, you may try
   one more fix; otherwise finish with unable_to_fix so a human takes over.
 - Finish by calling finish_remediation exactly once."""

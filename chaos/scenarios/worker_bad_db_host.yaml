@@ -1,0 +1,13 @@
+id: worker_bad_db_host
+title: Worker deploy with a typo in DB_HOST
+alert: "KubePodCrashLooping: a pod of deployment victim/worker is restarting repeatedly"
+inject:
+  - kubectl set env deploy/worker DB_HOST=postgress -n victim
+ground_truth:
+  category: bad_config
+  resource: deployment/worker
+oracle_fix:
+  - kubectl rollout undo deploy/worker -n victim
+fix_tier: safe
+settle_seconds: 45
+timeout_seconds: 180

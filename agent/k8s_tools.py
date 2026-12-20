@@ -215,33 +215,54 @@ def list_deployments(namespace: str) -> str:
     return _clip("\n".join(lines) or "No deployments.")
 
 
-def _container_summary(template) -> dict:
-    summary = {}
-    for c in template.spec.containers:
-        summary[c.name] = {
-            "image": c.image,
-            "command": " ".join(c.command or []),
-            "env": sorted(_env(e) for e in (c.env or [])),
-            "resources": str(c.resources.to_dict() if c.resources else {}),
-        }
-    return summary
+_SERIALIZER = client.ApiClient()
+_ANNOTATION_NOISE = {"deployment.kubernetes.io/revision"}
+
+
+def _plain(obj) -> dict:
+    return _SERIALIZER.sanitize_for_serialization(obj) or {}
+
+
+def _short(value) -> str:
+    text = json.dumps(value, sort_keys=True) if not isinstance(value, str) else repr(value)
+    return text if len(text) <= 160 else text[:157] + "..."
 
 
 def _diff_templates(old, new) -> list[str]:
+    """Compare two pod templates: every container field, pod-level settings, and annotations."""
     changes = []
-    a, b = _container_summary(old), _container_summary(new)
-    for name in sorted(set(a) | set(b)):
-        if name not in a or name not in b:
-            changes.append(f"container {name} {'added' if name in b else 'removed'}")
+    a_containers = {c["name"]: c for c in _plain(old).get("spec", {}).get("containers", [])}
+    b_containers = {c["name"]: c for c in _plain(new).get("spec", {}).get("containers", [])}
+    old_env_lookup = {c.name: c for c in old.spec.containers}
+    new_env_lookup = {c.name: c for c in new.spec.containers}
+    for name in sorted(set(a_containers) | set(b_containers)):
+        if name not in a_containers or name not in b_containers:
+            changes.append(f"container {name} {'added' if name in b_containers else 'removed'}")
             continue
-        for key in ("image", "command", "resources"):
-            if a[name][key] != b[name][key]:
-                changes.append(f"container {name} {key}: {a[name][key]!r} -> {b[name][key]!r}")
-        old_env, new_env = set(a[name]["env"]), set(b[name]["env"])
+        a, b = a_containers[name], b_containers[name]
+        for key in sorted((set(a) | set(b)) - {"env", "name"}):
+            if a.get(key) != b.get(key):
+                changes.append(f"container {name} {key}: {_short(a.get(key))} -> {_short(b.get(key))}")
+        old_env = {_env(e) for e in (old_env_lookup[name].env or [])}
+        new_env = {_env(e) for e in (new_env_lookup[name].env or [])}
         for e in sorted(new_env - old_env):
             changes.append(f"container {name} env added/changed: {e}")
         for e in sorted(old_env - new_env):
             changes.append(f"container {name} env removed/old value: {e}")
+
+    a_spec = {k: v for k, v in _plain(old).get("spec", {}).items() if k != "containers"}
+    b_spec = {k: v for k, v in _plain(new).get("spec", {}).items() if k != "containers"}
+    for key in sorted(set(a_spec) | set(b_spec)):
+        if a_spec.get(key) != b_spec.get(key):
+            changes.append(f"pod {key}: {_short(a_spec.get(key))} -> {_short(b_spec.get(key))}")
+
+    a_ann = (old.metadata.annotations or {}) if old.metadata else {}
+    b_ann = (new.metadata.annotations or {}) if new.metadata else {}
+    for key in sorted((set(a_ann) | set(b_ann)) - _ANNOTATION_NOISE):
+        if a_ann.get(key) != b_ann.get(key):
+            note = " (set by `kubectl rollout restart`: a restart, not a config change)" \
+                if key == "kubectl.kubernetes.io/restartedAt" else ""
+            changes.append(f"pod annotation {key}: {a_ann.get(key)!r} -> {b_ann.get(key)!r}{note}")
     return changes
 
 

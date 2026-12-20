@@ -1,0 +1,13 @@
+id: wrong_db_user
+title: Deploy with the wrong database username
+alert: "KubePodCrashLooping: a pod of deployment victim/api is restarting repeatedly"
+inject:
+  - kubectl set env deploy/api DB_USER=orders_app -n victim
+ground_truth:
+  category: bad_config
+  resource: deployment/api
+oracle_fix:
+  - kubectl rollout undo deploy/api -n victim
+fix_tier: safe
+settle_seconds: 45
+timeout_seconds: 180
