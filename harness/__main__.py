@@ -182,30 +182,35 @@ def main() -> None:
 
     fixer = FIXERS[args.fixer]
     results = []
-    stop = False
-    for run in range(1, args.runs + 1):
-        if args.runs > 1:
-            print(f"\n===== run {run} of {args.runs} =====")
-        for s in scenarios:
-            try:
-                result = run_scenario(s, fixer)
-            except Exception as exc:
-                print(f"[{s.id}] ERROR: {exc}")
-                result = {"scenario": s.id, "fixer": fixer.name, "status": "error", "error": str(exc)}
-            result["run"] = run
-            results.append(result)
-            error = (result.get("details") or {}).get("error") or ""
-            if "quota exhausted" in error:
-                print("\nStopping early: the LLM's quota or spending limit is used up, so every remaining scenario would fail.")
-                stop = True
-                break
-        if stop:
-            break
-
+    # Each result is saved the moment its scenario finishes, so a long run that gets
+    # interrupted keeps everything it completed.
     RESULTS_DIR.mkdir(exist_ok=True)
     suffix = f"-x{args.runs}" if args.runs > 1 else ""
     out = RESULTS_DIR / f"{datetime.now():%Y%m%d-%H%M%S}-{fixer.name}{suffix}.jsonl"
-    out.write_text("".join(json.dumps(r) + "\n" for r in results))
+    stop = False
+    try:
+        for run in range(1, args.runs + 1):
+            if args.runs > 1:
+                print(f"\n===== run {run} of {args.runs} =====")
+            for s in scenarios:
+                try:
+                    result = run_scenario(s, fixer)
+                except Exception as exc:
+                    print(f"[{s.id}] ERROR: {exc}")
+                    result = {"scenario": s.id, "fixer": fixer.name, "status": "error", "error": str(exc)}
+                result["run"] = run
+                results.append(result)
+                with out.open("a") as f:
+                    f.write(json.dumps(result) + "\n")
+                error = (result.get("details") or {}).get("error") or ""
+                if "quota exhausted" in error:
+                    print("\nStopping early: the LLM's quota or spending limit is used up, so every remaining scenario would fail.")
+                    stop = True
+                    break
+            if stop:
+                break
+    except KeyboardInterrupt:
+        print(f"\nInterrupted. Keeping the {len(results)} result(s) that finished.")
 
     print("\nCleaning up: resetting the app")
     reset()
