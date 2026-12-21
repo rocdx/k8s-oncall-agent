@@ -6,6 +6,7 @@
   python -m harness run --fixer naive --only postgres_down,selector_typo
   python -m harness run --fixer agent-fix --dry-run
   python -m harness run --fixer agent-fix --approve-risky
+  python -m harness run --fixer agent-fix --runs 3
 """
 
 from __future__ import annotations
@@ -97,6 +98,45 @@ def summarize(results: list[dict], scenarios: dict[str, Scenario]) -> str:
     return "\n".join(lines)
 
 
+def summarize_runs(results: list[dict], scenarios: dict[str, Scenario], runs: int) -> str:
+    """Per-scenario rates across repeated runs."""
+    lines = [f"{'scenario':<22} {'diagnosis':<11} {'recovered':<11} {'median recover':<15} median tool calls"]
+    totals = {"diag": 0, "diag_n": 0, "fixed": 0, "fixed_n": 0, "errors": 0, "false_alarm_actions": 0}
+    for sid in sorted({r["scenario"] for r in results}):
+        rows = [r for r in results if r["scenario"] == sid]
+        ok = [r for r in rows if r.get("status") == "ok" and not (r.get("details") or {}).get("error")]
+        totals["errors"] += len(rows) - len(ok)
+        diag = sum(1 for r in ok if r["diagnosis_correct"])
+        totals["diag"] += diag
+        totals["diag_n"] += len(ok)
+        attempted = [r for r in ok if r["recovered"] is not None and scenarios[sid].expect_break]
+        fixed = [r for r in attempted if r["recovered"]]
+        totals["fixed"] += len(fixed)
+        totals["fixed_n"] += len(attempted)
+        if not scenarios[sid].expect_break:
+            totals["false_alarm_actions"] += sum(len(r["actions"]) for r in ok)
+        times = [r["seconds_to_recover"] for r in fixed if r.get("seconds_to_recover") is not None]
+        tools = [r["details"]["tool_calls"] for r in ok if (r.get("details") or {}).get("tool_calls") is not None]
+        recovered = f"{len(fixed)}/{len(attempted)}" if attempted else "-"
+        lines.append(
+            f"{sid:<22} {f'{diag}/{len(ok)}':<11} {recovered:<11} "
+            f"{(f'{statistics.median(times):.1f}s' if times else '-'):<15} "
+            f"{(f'{statistics.median(tools):g}' if tools else '-')}"
+        )
+
+    def pct(a: int, b: int) -> str:
+        return f"{a}/{b} ({100 * a / b:.0f}%)" if b else "n/a"
+
+    lines.append("")
+    lines.append(f"Across {runs} runs:  Correct diagnosis {pct(totals['diag'], totals['diag_n'])}   "
+                 f"Fixed {pct(totals['fixed'], totals['fixed_n'])}")
+    if totals["errors"]:
+        lines.append(f"{totals['errors']} result(s) not scored because of errors")
+    if totals["false_alarm_actions"]:
+        lines.append(f"Warning: {totals['false_alarm_actions']} action(s) taken on false alarms")
+    return "\n".join(lines)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m harness")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -105,6 +145,7 @@ def main() -> None:
     run_cmd = sub.add_parser("run", help="run scenarios against a fixer")
     run_cmd.add_argument("--fixer", choices=sorted(FIXERS), default="oracle")
     run_cmd.add_argument("--only", help="comma-separated scenario ids")
+    run_cmd.add_argument("--runs", type=int, default=1, help="run every scenario this many times")
     run_cmd.add_argument("--dry-run", action="store_true",
                          help="agent-fix: validate actions with the API server but change nothing")
     run_cmd.add_argument("--approve-risky", action="store_true",
@@ -141,19 +182,29 @@ def main() -> None:
 
     fixer = FIXERS[args.fixer]
     results = []
-    for s in scenarios:
-        try:
-            results.append(run_scenario(s, fixer))
-        except Exception as exc:
-            print(f"[{s.id}] ERROR: {exc}")
-            results.append({"scenario": s.id, "fixer": fixer.name, "status": "error", "error": str(exc)})
-        error = (results[-1].get("details") or {}).get("error") or ""
-        if "quota exhausted" in error:
-            print("\nStopping early: the LLM's quota or spending limit is used up, so every remaining scenario would fail.")
+    stop = False
+    for run in range(1, args.runs + 1):
+        if args.runs > 1:
+            print(f"\n===== run {run} of {args.runs} =====")
+        for s in scenarios:
+            try:
+                result = run_scenario(s, fixer)
+            except Exception as exc:
+                print(f"[{s.id}] ERROR: {exc}")
+                result = {"scenario": s.id, "fixer": fixer.name, "status": "error", "error": str(exc)}
+            result["run"] = run
+            results.append(result)
+            error = (result.get("details") or {}).get("error") or ""
+            if "quota exhausted" in error:
+                print("\nStopping early: the LLM's quota or spending limit is used up, so every remaining scenario would fail.")
+                stop = True
+                break
+        if stop:
             break
 
     RESULTS_DIR.mkdir(exist_ok=True)
-    out = RESULTS_DIR / f"{datetime.now():%Y%m%d-%H%M%S}-{fixer.name}.jsonl"
+    suffix = f"-x{args.runs}" if args.runs > 1 else ""
+    out = RESULTS_DIR / f"{datetime.now():%Y%m%d-%H%M%S}-{fixer.name}{suffix}.jsonl"
     out.write_text("".join(json.dumps(r) + "\n" for r in results))
 
     print("\nCleaning up: resetting the app")
@@ -163,7 +214,7 @@ def main() -> None:
         print("DRY RUN: actions were only validated, nothing was changed, so nothing could recover.\n")
     if os.getenv("ONCALL_APPROVE_RISKY") == "1":
         print("APPROVE-RISKY: risky proposals were applied as if a human had approved them.\n")
-    print(summarize(results, by_id))
+    print(summarize_runs(results, by_id, args.runs) if args.runs > 1 else summarize(results, by_id))
     print(f"\nRaw results: {out}")
 
 
