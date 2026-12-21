@@ -40,8 +40,8 @@ Baselines on the same scenarios:
 | Fixer | What it does | Fixed | Diagnosis |
 |---|---|---|---|
 | oracle | Applies the known correct fix (proves every scenario is fixable) | 11/11 | 12/12 |
-| noop | Does nothing (proves every scenario actually breaks the app) | TODO | – |
-| naive | Restarts everything, the "turn it off and on again" approach | TODO | – |
+| noop | Does nothing (proves every scenario actually breaks the app) | 0/11 (none recover on their own in 180 s) | – |
+| naive | Restarts everything, the "turn it off and on again" approach | 0/11 (12 pod restarts, none helped) | – |
 | **agent-fix** | This project | **27/33 overall, 27/27 safe-tier** | **35/36** |
 
 "Recovered" means the app passed every health check (all deployments ready, no crash-looping pods, HTTP 200 from `/health`) and **stayed** healthy for 20 seconds. Recovery time is measured from the moment the incident is handed to the agent.
