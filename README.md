@@ -2,7 +2,9 @@
 
 An AI on-call engineer for Kubernetes. When something breaks in the cluster, the agent investigates with read-only tools, diagnoses the root cause, fixes it (safe fixes automatically, risky ones proposed for a human), and writes an incident report. A chaos benchmark breaks the cluster on purpose and scores how well it does.
 
-<!-- TODO: demo GIF here: watcher running, a fault injected, agent resolves it -->
+![Demo: the watcher catches a bad DB_HOST deploy and the agent rolls it back](docs/demo.gif)
+
+*Left: the watcher and agent. Right: a bad config is deployed. Waiting time is sped up; the real incident resolved in 86 s.*
 
 ## Results
 
